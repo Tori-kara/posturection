@@ -1,0 +1,147 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include "SparkFunLSM6DS3.h"
+
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+constexpr float FILTER_ALPHA = 0.98f;
+constexpr uint32_t SENSOR_INTERVAL_US = 10000;
+constexpr uint32_t OUTPUT_INTERVAL_MS = 100;
+constexpr uint16_t CALIBRATION_SAMPLES = 200;
+
+LSM6DS3* myIMU = nullptr;
+
+float gyroBiasY = 0.0f;
+float gyroBiasZ = 0.0f;
+float neutralPitch = 0.0f;
+float pitch = 0.0f;
+float yaw = 0.0f;
+uint32_t previousSensorMicros = 0;
+uint32_t previousOutputMillis = 0;
+
+uint8_t detectIMUAddress() {
+  for (uint8_t addr : {0x6B, 0x6A}) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) {
+      return addr;
+    }
+  }
+  return 0;
+}
+
+float calculatePitch(float accX, float accY, float accZ) {
+  return atan2(accX, sqrt(accY * accY + accZ * accZ)) * 180.0f / PI;
+}
+
+float wrapDegrees(float angle) {
+  while (angle > 180.0f) {
+    angle -= 360.0f;
+  }
+  while (angle < -180.0f) {
+    angle += 360.0f;
+  }
+  return angle;
+}
+
+void calibrateReferencePose() {
+  Serial.println("Calibration: stand upright and keep still...");
+
+  float gyroYSum = 0.0f;
+  float gyroZSum = 0.0f;
+  float pitchSum = 0.0f;
+
+  for (uint16_t sample = 0; sample < CALIBRATION_SAMPLES; sample++) {
+    float accX = myIMU->readFloatAccelX();
+    float accY = myIMU->readFloatAccelY();
+    float accZ = myIMU->readFloatAccelZ();
+
+    gyroYSum += myIMU->readFloatGyroY();
+    gyroZSum += myIMU->readFloatGyroZ();
+    pitchSum += calculatePitch(accX, accY, accZ);
+    delay(10);
+  }
+
+  gyroBiasY = gyroYSum / CALIBRATION_SAMPLES;
+  gyroBiasZ = gyroZSum / CALIBRATION_SAMPLES;
+  neutralPitch = pitchSum / CALIBRATION_SAMPLES;
+  pitch = neutralPitch;
+  yaw = 0.0f;
+  previousSensorMicros = micros();
+
+  Serial.printf("Neutral pitch: %6.2f deg. Relative yaw reset to 0 deg.\n",
+                neutralPitch);
+  Serial.println("Calibration complete. Send C to recalibrate.");
+}
+
+void updateOrientation(float dt) {
+  float accX = myIMU->readFloatAccelX();
+  float accY = myIMU->readFloatAccelY();
+  float accZ = myIMU->readFloatAccelZ();
+  float gyroY = myIMU->readFloatGyroY() - gyroBiasY;
+  float gyroZ = myIMU->readFloatGyroZ() - gyroBiasZ;
+
+  float accelPitch = calculatePitch(accX, accY, accZ);
+
+  // Pitch uses +X accelerometer tilt, so its matching rotation rate is -Y.
+  pitch = FILTER_ALPHA * (pitch - gyroY * dt) +
+          (1.0f - FILTER_ALPHA) * accelPitch;
+  yaw = wrapDegrees(yaw + gyroZ * dt);
+}
+
+void handleSerialCommands() {
+  while (Serial.available() > 0) {
+    char command = Serial.read();
+    if (command == 'c' || command == 'C') {
+      calibrateReferencePose();
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println("\n--- Posture IMU Initialization ---");
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+
+  uint8_t foundAddr = detectIMUAddress();
+  if (foundAddr == 0) {
+    Serial.println("ERROR: No LSM6DS3 detected on 0x6A or 0x6B!");
+    Serial.println("Check that SDA -> GPIO 21 and SCL -> GPIO 22.");
+    while (1) delay(1000);
+  }
+
+  Serial.printf("Found IMU at I2C address: 0x%02X\n", foundAddr);
+  myIMU = new LSM6DS3(I2C_MODE, foundAddr);
+
+  if (myIMU->begin() != 0) {
+    Serial.println("ERROR: Failed to initialize LSM6DS3 registers.");
+    while (1) delay(1000);
+  }
+
+  Serial.println("LSM6DS3 ready.");
+  calibrateReferencePose();
+}
+
+void loop() {
+  uint32_t nowMicros = micros();
+  if (nowMicros - previousSensorMicros >= SENSOR_INTERVAL_US) {
+    float dt = (nowMicros - previousSensorMicros) / 1000000.0f;
+    previousSensorMicros = nowMicros;
+
+    if (dt > 0.1f) {
+      dt = SENSOR_INTERVAL_US / 1000000.0f;
+    }
+    updateOrientation(dt);
+  }
+
+  handleSerialCommands();
+
+  uint32_t nowMillis = millis();
+  if (nowMillis - previousOutputMillis >= OUTPUT_INTERVAL_MS) {
+    previousOutputMillis = nowMillis;
+    Serial.printf("Pitch change: %6.2f deg | Yaw change: %6.2f deg\n",
+                  pitch - neutralPitch, yaw);
+  }
+}
